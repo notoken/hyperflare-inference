@@ -26,13 +26,18 @@ fn build_capability_selection(
     } else {
         Vec::new()
     };
-    let devices = flare_helios::runtime_core::NativeResources::visible_device_capabilities(
-        &ordinals,
-    )
-    .unwrap_or_default();
+    let (devices, host_ram) = match crate::hardware::probe_capabilities_isolated(&ordinals) {
+        Ok(probed) => (
+            probed.devices,
+            probed
+                .host_ram
+                .or_else(flare_helios::runtime_core::host_ram_bytes),
+        ),
+        Err(_) => (Vec::new(), flare_helios::runtime_core::host_ram_bytes()),
+    };
     Some(flare_helios::runtime_core::CapabilitySelection {
         devices,
-        host_ram: None,
+        host_ram,
         options: args.load_options(),
     })
 }

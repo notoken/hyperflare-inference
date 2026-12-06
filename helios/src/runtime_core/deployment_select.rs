@@ -100,6 +100,17 @@ pub struct CapabilitySelection {
     pub options: LoadOptions,
 }
 
+/// Pre-context capabilities observed on one host serving a single rank of a multi-host deployment.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RankCapability {
+    /// Observed GPU capability for this rank's local device, when available.
+    #[serde(default)]
+    pub device: Option<DeviceCapability>,
+    /// Raw `(available, total)` host RAM on this rank's host, when available.
+    #[serde(default)]
+    pub host_ram: Option<(u64, u64)>,
+}
+
 /// Outcome of capability-based deployment selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedDeployment {
@@ -407,9 +418,9 @@ impl DeploymentCapabilities {
     }
 
     /// Default serving headroom reserved beyond fixed allocations, minimum pools, and minimum
-    /// caches when no explicit `--memory-limit` overrides it.
+    /// caches when no explicit `--memory-limit` overrides it. Matches `memory.rs::headroom`.
     pub fn serving_headroom_bytes(&self) -> u64 {
-        self.reserve_bytes.max(1 << 30).saturating_add(HEADROOM_BYTES)
+        self.reserve_bytes.saturating_add(HEADROOM_BYTES)
     }
 
     /// Minimum aligned `Capacity::DEVICE_POOL` bytes required on `rank`.
@@ -418,6 +429,52 @@ impl DeploymentCapabilities {
             acc.checked_add(pool.min_bytes)
                 .ok_or_else(|| invalid("minimum device pool footprint overflow"))
         })
+    }
+
+    /// Minimum unified-DRAM bytes required on one integrated rank before serving starts (excluding
+    /// serving headroom and Selene's implicit host/system reserve, which depend on `--memory-limit`
+    /// and total unified DRAM): fixed device and fixed mapped-host allocations, pre-context driver
+    /// overhead, minimum `DEVICE_POOL` allocations, minimum KV/state caches, and the irreducible
+    /// `AsyncTransfer` unified-DRAM reserve.
+    pub fn min_integrated_rank_device_bytes(
+        &self,
+        rank: &RankMemoryProfile,
+        options: &LoadOptions,
+    ) -> Result<u64> {
+        let fixed = rank
+            .fixed_device_bytes
+            .saturating_add(rank.fixed_mapped_host_bytes)
+            .saturating_add(PRE_CONTEXT_OVERHEAD_BYTES);
+        let min_pools = Self::min_device_pool_bytes(rank)?;
+        let min_cache = self.min_cache_bytes(rank, options)?;
+        let async_budget = async_transfer_device_reserve_from_specs(
+            &rank.async_channels,
+            0,
+            0,
+            1,
+            options.pool_ram_limit,
+            true,
+        );
+        Ok(fixed
+            .saturating_add(min_pools)
+            .saturating_add(min_cache)
+            .saturating_add(async_budget.device_reserve))
+    }
+
+    /// Evaluate pre-context memory and pool feasibility on one host's local `devices` and
+    /// `host_ram` `(available, total)`. Returns `Ok(Ok(()))` when feasible or `Ok(Err(reason))`
+    /// when infeasible.
+    pub fn check_feasibility(
+        &self,
+        devices: &[DeviceCapability],
+        host_ram: (u64, u64),
+        requested_rank: Option<u32>,
+        options: &LoadOptions,
+    ) -> Result<std::result::Result<(), String>> {
+        match check_deployment_feasibility(self, devices, host_ram, requested_rank, options)? {
+            Feasibility::Feasible => Ok(Ok(())),
+            Feasibility::Infeasible(reason) => Ok(Err(reason)),
+        }
     }
 
     /// Minimum device bytes required on one discrete rank before serving starts: fixed device
@@ -523,6 +580,42 @@ fn format_gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
+fn check_device_pool_minimums(
+    rank: &RankMemoryProfile,
+    avail_after_async: u64,
+    min_cache: u64,
+    device_total: u64,
+    pool_vram_limit: Option<super::PoolMemoryLimit>,
+) -> Option<String> {
+    if rank.device_pools.is_empty() {
+        return None;
+    }
+    let mut rem = avail_after_async;
+    for (idx, pool) in rank.device_pools.iter().enumerate() {
+        let later_mins: u64 = rank.device_pools[idx + 1..]
+            .iter()
+            .fold(0u64, |acc, later| acc.saturating_add(later.min_bytes));
+        let avail_for_pool = rem.saturating_sub(min_cache.saturating_add(later_mins));
+        let cap_bytes = pool_vram_limit.map(|limit| limit.cap_bytes(avail_for_pool, device_total));
+        let chosen = crate::async_transfer::resolve_pool_bytes(
+            avail_for_pool,
+            cap_bytes,
+            pool.max_bytes,
+            pool.alignment,
+        );
+        if chosen < pool.min_bytes {
+            return Some(format!(
+                "rank {} device pool requires >= {}, cap/memory allows {}",
+                rank.rank,
+                format_gib(pool.min_bytes),
+                format_gib(chosen),
+            ));
+        }
+        rem = rem.saturating_sub(chosen);
+    }
+    None
+}
+
 fn check_deployment_feasibility(
     cap: &DeploymentCapabilities,
     devices: &[DeviceCapability],
@@ -542,6 +635,16 @@ fn check_deployment_feasibility(
             };
             vec![rank]
         }
+        // Rank zero of a multi-host deployment runs only rank 0 locally on host 0; cluster-wide
+        // feasibility across remote hosts uses `select_cluster_deployment`.
+        None if cap.cluster_world.is_some() => {
+            let Some(rank) = cap.ranks.iter().find(|r| r.rank == 0) else {
+                return Ok(Feasibility::Infeasible(
+                    "rank 0 is not present in deployment".into(),
+                ));
+            };
+            vec![rank]
+        }
         None => cap.ranks.iter().collect(),
     };
     if devices.len() < selected_ranks.len() {
@@ -550,6 +653,17 @@ fn check_deployment_feasibility(
             selected_ranks.len(),
             devices.len()
         )));
+    }
+    for (_, dev) in selected_ranks.iter().zip(devices.iter()) {
+        if dev.architecture != cap.architecture {
+            return Ok(Feasibility::Infeasible(format!(
+                "targets SM{}.{}, device is SM{}.{}",
+                cap.architecture[0],
+                cap.architecture[1],
+                dev.architecture[0],
+                dev.architecture[1],
+            )));
+        }
     }
     let headroom = cap.serving_headroom_bytes();
     let discrete_ranks = devices
@@ -568,8 +682,9 @@ fn check_deployment_feasibility(
         let mut shared_fixed = 0u64;
         let mut shared_min_pools = 0u64;
         let mut shared_min_cache = 0u64;
-        let mut shared_async_reserve = 0u64;
+        let mut shared_min_async_reserve = 0u64;
         let mut shared_memory: Option<MemorySnapshot> = None;
+        let mut integrated_ranks = Vec::with_capacity(integrated_count);
 
         for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
             if !dev.integrated {
@@ -588,22 +703,20 @@ fn check_deployment_feasibility(
                 .saturating_add(PRE_CONTEXT_OVERHEAD_BYTES);
             let min_pools = DeploymentCapabilities::min_device_pool_bytes(rank)?;
             let min_cache = cap.min_cache_bytes(rank, options)?;
-            shared_fixed = shared_fixed.saturating_add(fixed);
-            shared_min_pools = shared_min_pools.saturating_add(min_pools);
-            shared_min_cache = shared_min_cache.saturating_add(min_cache);
-            let async_budget = async_transfer_device_reserve_from_specs(
+            let min_async = async_transfer_device_reserve_from_specs(
                 &rank.async_channels,
-                dev.memory
-                    .free
-                    .saturating_sub(fixed)
-                    .saturating_sub(min_cache)
-                    .saturating_sub(min_pools),
+                0,
                 dev.memory.total,
                 1,
                 options.pool_ram_limit,
                 true,
             );
-            shared_async_reserve = shared_async_reserve.saturating_add(async_budget.device_reserve);
+            shared_fixed = shared_fixed.saturating_add(fixed);
+            shared_min_pools = shared_min_pools.saturating_add(min_pools);
+            shared_min_cache = shared_min_cache.saturating_add(min_cache);
+            shared_min_async_reserve =
+                shared_min_async_reserve.saturating_add(min_async.device_reserve);
+            integrated_ranks.push((rank, dev, min_pools, min_cache));
         }
 
         let memory = shared_memory.unwrap();
@@ -611,7 +724,7 @@ fn check_deployment_feasibility(
             let total_needed = shared_fixed
                 .saturating_add(shared_min_pools)
                 .saturating_add(shared_min_cache)
-                .saturating_add(shared_async_reserve);
+                .saturating_add(shared_min_async_reserve);
             return Ok(Feasibility::Infeasible(format!(
                 "needs {} > {} free unified memory",
                 format_gib(total_needed),
@@ -635,7 +748,7 @@ fn check_deployment_feasibility(
                 let total_needed = shared_fixed
                     .saturating_add(shared_min_pools)
                     .saturating_add(shared_min_cache)
-                    .saturating_add(shared_async_reserve);
+                    .saturating_add(shared_min_async_reserve);
                 let budget_cap = options
                     .memory_limit
                     .and_then(|l| l.occupied_bytes(memory.total))
@@ -647,15 +760,42 @@ fn check_deployment_feasibility(
                 )));
             }
         };
-        let post_fixed_needed = shared_min_pools
-            .saturating_add(shared_min_cache)
-            .saturating_add(shared_async_reserve);
-        if post_fixed_needed > avail_after_fixed {
-            return Ok(Feasibility::Infeasible(format!(
-                "needs {} > {} available unified memory",
-                format_gib(shared_fixed.saturating_add(post_fixed_needed)),
-                format_gib(shared_fixed.saturating_add(avail_after_fixed)),
-            )));
+        // Match `memory.rs`: apply `limited_budget` and divide across local integrated ranks
+        // before computing `AsyncTransfer` reserves and checking `DEVICE_POOL` minimums.
+        let per_rank_avail = avail_after_fixed / (integrated_count as u64);
+        for (rank, dev, min_pools, min_cache) in integrated_ranks {
+            let ram_avail = per_rank_avail.saturating_sub(min_cache.saturating_add(min_pools));
+            let async_budget = async_transfer_device_reserve_from_specs(
+                &rank.async_channels,
+                ram_avail,
+                dev.memory.total,
+                1,
+                options.pool_ram_limit,
+                true,
+            );
+            let post_fixed_needed = min_pools
+                .saturating_add(min_cache)
+                .saturating_add(async_budget.device_reserve);
+            if post_fixed_needed > per_rank_avail {
+                return Ok(Feasibility::Infeasible(format!(
+                    "needs {} > {} available unified memory",
+                    format_gib(
+                        shared_fixed.saturating_add(
+                            post_fixed_needed.saturating_mul(integrated_count as u64)
+                        )
+                    ),
+                    format_gib(shared_fixed.saturating_add(avail_after_fixed)),
+                )));
+            }
+            if let Some(reason) = check_device_pool_minimums(
+                rank,
+                per_rank_avail.saturating_sub(async_budget.device_reserve),
+                min_cache,
+                dev.memory.total,
+                options.pool_vram_limit,
+            ) {
+                return Ok(Feasibility::Infeasible(reason));
+            }
         }
     }
 
@@ -683,17 +823,8 @@ fn check_deployment_feasibility(
     );
     let mapped_host_page_tables = total_fixed_mapped_host.div_ceil(512);
 
-    // Per-rank feasibility for discrete GPUs (and explicit `--pool-vram` floor checks).
+    // Per-rank feasibility for discrete GPUs.
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
-        if dev.architecture != cap.architecture {
-            return Ok(Feasibility::Infeasible(format!(
-                "targets SM{}.{}, device is SM{}.{}",
-                cap.architecture[0],
-                cap.architecture[1],
-                dev.architecture[0],
-                dev.architecture[1],
-            )));
-        }
         if dev.integrated {
             continue;
         }
@@ -764,34 +895,14 @@ fn check_deployment_feasibility(
                 format_gib(fixed.saturating_add(avail_after_fixed)),
             )));
         }
-        // Verify each runtime-sized `DEVICE_POOL` still meets its declared `Sizing.minimum`
-        // under any explicit `--pool-vram` cap.
-        if !rank.device_pools.is_empty() {
-            let mut rem = avail_after_fixed.saturating_sub(async_budget.device_reserve);
-            for (idx, pool) in rank.device_pools.iter().enumerate() {
-                let later_mins: u64 = rank.device_pools[idx + 1..]
-                    .iter()
-                    .fold(0u64, |acc, later| acc.saturating_add(later.min_bytes));
-                let avail_for_pool = rem.saturating_sub(min_cache.saturating_add(later_mins));
-                let cap_bytes = options
-                    .pool_vram_limit
-                    .map(|limit| limit.cap_bytes(avail_for_pool, dev.memory.total));
-                let chosen = crate::async_transfer::resolve_pool_bytes(
-                    avail_for_pool,
-                    cap_bytes,
-                    pool.max_bytes,
-                    pool.alignment,
-                );
-                if chosen < pool.min_bytes {
-                    return Ok(Feasibility::Infeasible(format!(
-                        "rank {} device pool requires >= {}, cap/memory allows {}",
-                        rank.rank,
-                        format_gib(pool.min_bytes),
-                        format_gib(chosen),
-                    )));
-                }
-                rem = rem.saturating_sub(chosen);
-            }
+        if let Some(reason) = check_device_pool_minimums(
+            rank,
+            avail_after_fixed.saturating_sub(async_budget.device_reserve),
+            min_cache,
+            dev.memory.total,
+            options.pool_vram_limit,
+        ) {
+            return Ok(Feasibility::Infeasible(reason));
         }
     }
     Ok(Feasibility::Feasible)
@@ -932,6 +1043,138 @@ pub fn select_deployment(
     }
 
     // Stage 4: Pure structural ranking (resident -> non-disk pooled -> pooled async offload).
+    feasible.sort_by(|a, b| a.structural_rank().cmp(&b.structural_rank()));
+    let chosen = feasible[0];
+    let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
+    if !mem_rejections.is_empty() {
+        summary.push_str(&format!("; skipped {}", mem_rejections.join(", ")));
+    } else if !cap_rejections.is_empty() {
+        summary.push_str(&format!("; filtered {}", cap_rejections.join(", ")));
+    }
+    Ok(SelectedDeployment {
+        index: chosen.index,
+        deployment_id: chosen.deployment_id.clone(),
+        summary,
+    })
+}
+
+/// Select one multi-host deployment across a cluster of per-rank hosts.
+///
+/// Each entry in `ranks` corresponds to one host running rank `r` (`0..world`) with its own GPU
+/// and host RAM. A candidate deployment is feasible only when every rank that reported device
+/// capabilities fits on its own host without sharing host RAM or unified DRAM across hosts.
+pub fn select_cluster_deployment(
+    candidates: &[DeploymentCapabilities],
+    requested_tp: Option<u32>,
+    ranks: &[RankCapability],
+    options: &LoadOptions,
+) -> Result<SelectedDeployment> {
+    if candidates.is_empty() {
+        return Err(invalid("core holds no prepared deployment"));
+    }
+    let world = u32::try_from(ranks.len())
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| invalid("cluster deployment selection requires at least one rank"))?;
+
+    let mut matching: Vec<&DeploymentCapabilities> = candidates
+        .iter()
+        .filter(|c| c.cluster_world == Some(world))
+        .filter(|c| requested_tp.is_none_or(|tp| c.tensor_parallel == tp))
+        .filter(|c| (0..world).all(|rank| c.ranks.iter().any(|r| r.rank == rank)))
+        .collect();
+
+    if matching.is_empty() {
+        let available: Vec<u32> = candidates.iter().map(|c| c.tensor_parallel).collect();
+        return Err(invalid(format!(
+            "core has no {world}-rank multi-host deployment (available TP sizes: {available:?})"
+        )));
+    }
+
+    if let Some(arch) = ranks.iter().find_map(|r| r.device.map(|d| d.architecture)) {
+        let arch_matching: Vec<&DeploymentCapabilities> = matching
+            .iter()
+            .copied()
+            .filter(|c| c.architecture == arch)
+            .collect();
+        if !arch_matching.is_empty() {
+            matching = arch_matching;
+        }
+    }
+
+    if matching.len() == 1 {
+        let only = matching[0];
+        if options.mtp_draft_tokens == Some(0) && !only.has_decode_graph {
+            return Err(invalid(format!(
+                "{}: does not include non-speculative decode graphs (re-export with --include-no-mtp)",
+                only.deployment_id
+            )));
+        }
+        return Ok(SelectedDeployment {
+            index: only.index,
+            deployment_id: only.deployment_id.clone(),
+            summary: format!("{} ({})", only.deployment_id, only.mode_label()),
+        });
+    }
+
+    let mut cap_rejections = Vec::new();
+    let mut capable = Vec::new();
+    for &cand in &matching {
+        match cand.check_requested_capabilities(options) {
+            Ok(()) => capable.push(cand),
+            Err(reason) => cap_rejections.push(reason),
+        }
+    }
+    if capable.is_empty() {
+        return Err(invalid(format!(
+            "no deployment satisfies the requested serving capabilities ({})",
+            cap_rejections.join("; ")
+        )));
+    }
+
+    let mut feasible = Vec::new();
+    let mut mem_rejections = Vec::new();
+    for &cand in &capable {
+        let mut rejection = None;
+        for (rank_idx, rank_cap) in ranks.iter().enumerate() {
+            let Some(dev) = rank_cap.device else {
+                continue;
+            };
+            let host_ram = rank_cap.host_ram.unwrap_or((0, 0));
+            match check_deployment_feasibility(
+                cand,
+                std::slice::from_ref(&dev),
+                host_ram,
+                Some(rank_idx as u32),
+                options,
+            )? {
+                Feasibility::Feasible => {}
+                Feasibility::Infeasible(reason) => {
+                    let formatted = if reason.starts_with("rank ") {
+                        reason
+                    } else {
+                        format!("rank {rank_idx} {reason}")
+                    };
+                    rejection = Some(formatted);
+                    break;
+                }
+            }
+        }
+        match rejection {
+            None => feasible.push(cand),
+            Some(reason) => mem_rejections.push(format!("{}: {reason}", cand.deployment_id)),
+        }
+    }
+
+    if feasible.is_empty() {
+        let mut all_reasons = cap_rejections;
+        all_reasons.extend(mem_rejections);
+        return Err(invalid(format!(
+            "no deployment fits the cluster GPU memory and serving limits ({})",
+            all_reasons.join("; ")
+        )));
+    }
+
     feasible.sort_by(|a, b| a.structural_rank().cmp(&b.structural_rank()));
     let chosen = feasible[0];
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
@@ -1482,5 +1725,270 @@ mod tests {
             DeploymentCapabilities::from_bodies(0, "gb202", &base_deployment, &[strided_rank])
                 .unwrap();
         assert!(strided_cap.has_mapped_host_weights);
+    }
+
+    #[test]
+    fn serving_headroom_matches_memory_headroom_without_artificial_gib_floor() {
+        let mut cap = qwen38_resident(0);
+        cap.reserve_bytes = 0;
+        assert_eq!(cap.serving_headroom_bytes(), HEADROOM_BYTES);
+
+        cap.reserve_bytes = 512 * MIB;
+        assert_eq!(cap.serving_headroom_bytes(), 512 * MIB + HEADROOM_BYTES);
+
+        cap.reserve_bytes = 2 * GIB;
+        assert_eq!(cap.serving_headroom_bytes(), 2 * GIB + HEADROOM_BYTES);
+    }
+
+    #[test]
+    fn integrated_gpu_enforces_pool_vram_minimum_and_budgets_before_async_reserve() {
+        let mut res = qwen38_resident(0);
+        res.deployment_id = "gb10-tp1-fixed".into();
+        res.hardware_identity = "gb10".into();
+        res.architecture = [12, 1];
+        res.ranks[0].fixed_device_bytes = 69 * GIB;
+
+        let mut pooled = qwen38_pooled(1);
+        pooled.deployment_id = "gb10-tp1-pooled".into();
+        pooled.hardware_identity = "gb10".into();
+        pooled.architecture = [12, 1];
+        pooled.ranks[0].fixed_device_bytes = 12 * GIB;
+
+        let spark_128g = DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            memory: MemorySnapshot {
+                free: 112 * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(48),
+        };
+
+        // `--pool-vram 100M` below Sizing.minimum (338 MiB) must reject on integrated GPUs too.
+        let err_bytes = select_deployment(
+            &[res.clone(), pooled.clone()],
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![spark_128g],
+                host_ram: Some((112 * GIB, 128 * GIB)),
+                options: LoadOptions {
+                    pool_vram_limit: Some(PoolMemoryLimit(MemoryLimit::Bytes(100 * MIB))),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_bytes.contains("device pool requires"), "{err_bytes}");
+
+        // `--pool-vram 0.001` (128 MiB of 128 GiB) below Sizing.minimum must also reject.
+        let err_frac = select_deployment(
+            &[res.clone(), pooled.clone()],
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![spark_128g],
+                host_ram: Some((112 * GIB, 128 * GIB)),
+                options: LoadOptions {
+                    pool_vram_limit: Some(PoolMemoryLimit(MemoryLimit::Fraction(0.001))),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_frac.contains("device pool requires"), "{err_frac}");
+
+        // `--memory-limit 40G --pool-ram 64G` on 128 GiB Spark: `limited_budget` must run before
+        // `async_transfer_device_reserve_from_specs` so the host pool clamps within the 40 GiB
+        // budget (matching `memory.rs`) instead of sizing against unbudgeted 112 GiB free RAM and
+        // falsely rejecting the pooled deployment.
+        let chosen = select_deployment(
+            &[res, pooled],
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![spark_128g],
+                host_ram: Some((112 * GIB, 128 * GIB)),
+                options: LoadOptions {
+                    memory_limit: Some(MemoryLimit::Bytes(40 * GIB)),
+                    pool_ram_limit: Some(PoolMemoryLimit(MemoryLimit::Bytes(64 * GIB))),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen.deployment_id, "gb10-tp1-pooled");
+    }
+
+    #[test]
+    fn multi_host_rank_zero_local_check_and_cluster_negotiation_respect_per_host_budgets() {
+        let make_tp2_cluster = |id: &str,
+                                arch: [i32; 2],
+                                fixed_gib: u64,
+                                mapped_gib: u64,
+                                pooled: bool| {
+            let mut dep = if pooled {
+                qwen38_pooled(1)
+            } else {
+                qwen38_resident(0)
+            };
+            dep.deployment_id = id.into();
+            dep.architecture = arch;
+            dep.tensor_parallel = 2;
+            dep.cluster_world = Some(2);
+            dep.has_mapped_host_weights = mapped_gib > 0;
+            dep.ranks[0].fixed_device_bytes = fixed_gib * GIB;
+            dep.ranks[0].fixed_mapped_host_bytes = mapped_gib * GIB;
+            let mut r1 = dep.ranks[0].clone();
+            r1.rank = 1;
+            dep.ranks.push(r1);
+            dep
+        };
+
+        // Local rank-0 check on a 1-GPU host with a multi-host TP2 core must evaluate rank 0 on
+        // the single local GPU rather than demanding 2 local devices on one host.
+        let res_disc = make_tp2_cluster("gb202-tp2-fixed", [12, 0], 45, 0, false);
+        let mapped_disc = make_tp2_cluster("gb202-tp2-mapped", [12, 0], 20, 120, false);
+        let pool_disc = make_tp2_cluster("gb202-tp2-pooled", [12, 0], 6, 0, true);
+        let local_r0 = select_deployment(
+            &[res_disc.clone(), pool_disc.clone()],
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96)],
+                host_ram: Some((200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(local_r0.deployment_id, "gb202-tp2-fixed");
+
+        // Cluster-wide negotiation: rank 0 has 96 GiB, rank 1 has 32 GiB -> picks pooled.
+        let cluster_disc = select_cluster_deployment(
+            &[res_disc.clone(), pool_disc.clone()],
+            Some(2),
+            &[
+                RankCapability {
+                    device: Some(discrete_gpu(94, 96)),
+                    host_ram: Some((200 * GIB, 256 * GIB)),
+                },
+                RankCapability {
+                    device: Some(discrete_gpu(31, 32)),
+                    host_ram: Some((200 * GIB, 256 * GIB)),
+                },
+            ],
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cluster_disc.deployment_id, "gb202-tp2-pooled");
+        assert!(
+            cluster_disc.summary.contains("rank 1"),
+            "{}",
+            cluster_disc.summary
+        );
+
+        // Per-host RAM independence: rank 0 has 512 GiB RAM, rank 1 has 64 GiB RAM ->
+        // mapped-host resident needing 120 GiB per host fails on rank 1 -> picks pooled.
+        let cluster_ram = select_cluster_deployment(
+            &[mapped_disc, pool_disc.clone()],
+            Some(2),
+            &[
+                RankCapability {
+                    device: Some(discrete_gpu(31, 32)),
+                    host_ram: Some((450 * GIB, 512 * GIB)),
+                },
+                RankCapability {
+                    device: Some(discrete_gpu(31, 32)),
+                    host_ram: Some((56 * GIB, 64 * GIB)),
+                },
+            ],
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cluster_ram.deployment_id, "gb202-tp2-pooled");
+        assert!(
+            cluster_ram.summary.contains("rank 1")
+                && cluster_ram.summary.contains("fixed mapped host memory"),
+            "{}",
+            cluster_ram.summary
+        );
+
+        // Two 128 GiB GB10 hosts each holding one rank of a 75 GiB/rank resident deployment:
+        // each host has its own 128 GiB unified DRAM (must NOT sum to 150 GiB on one host).
+        let res_spark = make_tp2_cluster("gb10-tp2-fixed", [12, 1], 75, 0, false);
+        let pool_spark = make_tp2_cluster("gb10-tp2-pooled", [12, 1], 12, 0, true);
+        let spark = |free_gib: u64| DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            memory: MemorySnapshot {
+                free: free_gib * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(48),
+        };
+        let spark_res = select_cluster_deployment(
+            &[res_spark.clone(), pool_spark.clone()],
+            Some(2),
+            &[
+                RankCapability {
+                    device: Some(spark(112)),
+                    host_ram: Some((112 * GIB, 128 * GIB)),
+                },
+                RankCapability {
+                    device: Some(spark(112)),
+                    host_ram: Some((112 * GIB, 128 * GIB)),
+                },
+            ],
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(spark_res.deployment_id, "gb10-tp2-fixed");
+
+        // When rank 1 has only 60 GiB free unified DRAM, cluster falls back to pooled.
+        let spark_pool = select_cluster_deployment(
+            &[res_spark, pool_spark],
+            Some(2),
+            &[
+                RankCapability {
+                    device: Some(spark(112)),
+                    host_ram: Some((112 * GIB, 128 * GIB)),
+                },
+                RankCapability {
+                    device: Some(spark(60)),
+                    host_ram: Some((60 * GIB, 128 * GIB)),
+                },
+            ],
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(spark_pool.deployment_id, "gb10-tp2-pooled");
+        assert!(spark_pool.summary.contains("rank 1"), "{}", spark_pool.summary);
+
+        // When rank 1 cannot fit even the pooled deployment, reject with a rank-1 diagnostic.
+        let err = select_cluster_deployment(
+            &[res_disc, pool_disc],
+            Some(2),
+            &[
+                RankCapability {
+                    device: Some(discrete_gpu(94, 96)),
+                    host_ram: Some((200 * GIB, 256 * GIB)),
+                },
+                RankCapability {
+                    device: Some(discrete_gpu(4, 32)),
+                    host_ram: Some((200 * GIB, 256 * GIB)),
+                },
+            ],
+            &LoadOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("gb202-tp2-fixed")
+                && err.contains("gb202-tp2-pooled")
+                && err.contains("rank 1"),
+            "{err}"
+        );
     }
 }

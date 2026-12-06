@@ -101,6 +101,12 @@ pub struct NodeStatus {
     /// The local address the node routes toward the address a request named as `toward`.
     #[serde(default)]
     pub address_toward: Option<String>,
+    /// Total host RAM in bytes (cgroup v2 clamped on Linux); absent on older agents.
+    #[serde(default)]
+    pub host_memory_total: Option<u64>,
+    /// Available host RAM in bytes (cgroup v2 clamped on Linux); absent on older agents.
+    #[serde(default)]
+    pub host_memory_free: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -124,8 +130,20 @@ pub struct GpuStatus {
     pub revision: String,
     pub memory_total: u64,
     pub memory_free: u64,
+    /// True for integrated unified-DRAM GPUs (such as GB10/Orin); absent on older agents.
+    #[serde(default)]
+    pub integrated: Option<bool>,
     /// The running group holding the GPU.
     pub group: Option<String>,
+}
+
+impl GpuStatus {
+    /// True when the agent reported an integrated GPU, or when an older agent omitted the field
+    /// on a known unified-memory SoC revision (`gb10`, `gb10b`, `ga10b`).
+    pub fn is_integrated(&self) -> bool {
+        self.integrated
+            .unwrap_or_else(|| super::gpu::is_integrated_revision(&self.revision))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -146,6 +164,14 @@ pub struct CoreFileStatus {
 impl NodeStatus {
     pub fn running(&self) -> impl Iterator<Item = &GroupStatus> {
         self.groups.iter().filter(|g| g.running)
+    }
+
+    /// Raw `(available, total)` host RAM reported by the agent, or `(0, 0)` when absent.
+    pub fn host_ram(&self) -> (u64, u64) {
+        match (self.host_memory_free, self.host_memory_total) {
+            (Some(free), Some(total)) if total > 0 => (free.min(total), total),
+            _ => (0, 0),
+        }
     }
 }
 
@@ -287,16 +313,12 @@ pub struct RankEnd {
 }
 
 /// Orbit placement and lifecycle management use the shared paired-agent client.
-/// Build one authenticated download request with public verification profiles.
-/// Controller-local profile paths are parsed here and never sent to the node.
-fn download_request(
-    source: &str,
-    revision: &str,
-    options: &crate::cli::HubOptions,
+/// Merge explicit/development publisher profiles with remembered and imported trust-store
+/// profiles so controller operations recognize third-party signers remembered in `trust.toml`.
+fn controller_publisher_profiles(
     publisher_keys: &[PathBuf],
     trust_store: Option<&Path>,
-    access_token: Option<String>,
-) -> Result<super::agent::DownloadRequest, Failure> {
+) -> Result<Vec<Publisher>, Failure> {
     let mut profiles =
         crate::trust::publishers(publisher_keys, true, crate::environment::home_directory)
             .map_err(|error| error.to_string())?;
@@ -312,6 +334,20 @@ fn download_request(
             profiles.push(remembered);
         }
     }
+    Ok(profiles)
+}
+
+/// Build one authenticated download request with public verification profiles.
+/// Controller-local profile paths are parsed here and never sent to the node.
+fn download_request(
+    source: &str,
+    revision: &str,
+    options: &crate::cli::HubOptions,
+    publisher_keys: &[PathBuf],
+    trust_store: Option<&Path>,
+    access_token: Option<String>,
+) -> Result<super::agent::DownloadRequest, Failure> {
+    let profiles = controller_publisher_profiles(publisher_keys, trust_store)?;
     Ok(super::agent::DownloadRequest {
         source: source.into(),
         // These paths describe the controller. The node must use its own cache
@@ -2577,24 +2613,146 @@ fn apply_memory_limit_to_statuses(
     limit: Option<MemoryLimit>,
 ) -> Vec<NodeStatus> {
     let mut adjusted = statuses.to_vec();
-    let Some(limit) = limit else {
-        return adjusted;
-    };
     for status in &mut adjusted {
         for gpu in &mut status.gpus {
-            let cap = match limit {
-                MemoryLimit::Bytes(bytes) => Some(bytes),
-                MemoryLimit::Fraction(fraction) => {
-                    Some((gpu.memory_total as f64 * fraction).floor() as u64)
+            match limit {
+                None if gpu.is_integrated() => {
+                    let host_reserve =
+                        runtime_core::integrated_host_reserve_bytes(gpu.memory_total);
+                    gpu.memory_free = gpu.memory_free.saturating_sub(host_reserve);
                 }
-                MemoryLimit::Reserve(_) => None,
-            };
-            if let Some(cap) = cap {
-                gpu.memory_free = gpu.memory_free.min(cap);
+                Some(MemoryLimit::Bytes(bytes)) => {
+                    gpu.memory_free = gpu.memory_free.min(bytes);
+                }
+                Some(MemoryLimit::Fraction(fraction)) => {
+                    let cap = (gpu.memory_total as f64 * fraction).floor() as u64;
+                    gpu.memory_free = gpu.memory_free.min(cap);
+                }
+                None | Some(MemoryLimit::Reserve(_)) => {}
             }
         }
     }
     adjusted
+}
+
+fn gpu_device_capability(gpu: &GpuStatus, architecture: [i32; 2]) -> runtime_core::DeviceCapability {
+    runtime_core::DeviceCapability {
+        architecture,
+        integrated: gpu.is_integrated(),
+        memory: runtime_core::MemorySnapshot {
+            free: gpu.memory_free,
+            total: gpu.memory_total,
+        },
+        multi_processor_count: None,
+    }
+}
+
+fn node_host_ram(status: &NodeStatus, gpus: &[&GpuStatus]) -> (u64, u64) {
+    let ram = status.host_ram();
+    if ram.1 > 0 {
+        return ram;
+    }
+    // On integrated GPUs, an older agent that omits `host_memory_*` still reports host DRAM
+    // in `gpu.memory_free` / `gpu.memory_total`.
+    if let Some(gpu) = gpus.iter().find(|gpu| gpu.is_integrated()) {
+        return (gpu.memory_free.min(gpu.memory_total), gpu.memory_total);
+    }
+    (0, 0)
+}
+
+fn verify_placement_feasibility(
+    cand: &runtime_core::DeploymentCapabilities,
+    placements: &[plan::Placement],
+    statuses: &[NodeStatus],
+    options: &runtime_core::LoadOptions,
+) -> Result<std::result::Result<(), (usize, Vec<String>, String)>, Failure> {
+    let multi_host = cand.cluster_world.is_some();
+    if multi_host {
+        for member in placements {
+            let status = &statuses[member.node];
+            let Some(uuid) = member.gpus.first() else {
+                return Ok(Err((
+                    member.node,
+                    Vec::new(),
+                    "placement assigned no GPU".into(),
+                )));
+            };
+            let Some(gpu) = status.gpus.iter().find(|g| &g.uuid == uuid) else {
+                return Ok(Err((
+                    member.node,
+                    member.gpus.clone(),
+                    format!("GPU {uuid} is missing from node status"),
+                )));
+            };
+            let dev = gpu_device_capability(gpu, cand.architecture);
+            let host_ram = node_host_ram(status, &[gpu]);
+            let rank_id = cand
+                .ranks
+                .get(member.rank)
+                .map(|r| r.rank)
+                .unwrap_or(member.rank as u32);
+            if let Err(reason) = cand
+                .check_feasibility(std::slice::from_ref(&dev), host_ram, Some(rank_id), options)
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(Err((member.node, member.gpus.clone(), reason)));
+            }
+        }
+        return Ok(Ok(()));
+    }
+
+    let Some(member) = placements.first() else {
+        return Ok(Ok(()));
+    };
+    let status = &statuses[member.node];
+    let mut gpus = Vec::with_capacity(member.gpus.len());
+    let mut devs = Vec::with_capacity(member.gpus.len());
+    for uuid in &member.gpus {
+        let Some(gpu) = status.gpus.iter().find(|g| &g.uuid == uuid) else {
+            return Ok(Err((
+                member.node,
+                member.gpus.clone(),
+                format!("GPU {uuid} is missing from node status"),
+            )));
+        };
+        gpus.push(gpu);
+        devs.push(gpu_device_capability(gpu, cand.architecture));
+    }
+    let host_ram = node_host_ram(status, &gpus);
+    if let Err(reason) = cand
+        .check_feasibility(&devs, host_ram, None, options)
+        .map_err(|e| e.to_string())?
+    {
+        let exclude = if devs.iter().any(|d| d.integrated)
+            || reason.contains("fixed mapped host memory")
+        {
+            status.gpus.iter().map(|g| g.uuid.clone()).collect()
+        } else {
+            let failing: Vec<String> = member
+                .gpus
+                .iter()
+                .zip(devs.iter())
+                .zip(cand.ranks.iter())
+                .filter_map(|((uuid, dev), rank)| {
+                    cand.check_feasibility(
+                        std::slice::from_ref(dev),
+                        host_ram,
+                        Some(rank.rank),
+                        options,
+                    )
+                    .ok()
+                    .and_then(|res| res.err().map(|_| uuid.clone()))
+                })
+                .collect();
+            if failing.is_empty() {
+                member.gpus.clone()
+            } else {
+                failing
+            }
+        };
+        return Ok(Err((member.node, exclude, reason)));
+    }
+    Ok(Ok(()))
 }
 
 fn choose_pool_deployment(
@@ -2646,22 +2804,17 @@ fn choose_pool_deployment(
     let adjusted_statuses = apply_memory_limit_to_statuses(pool.statuses, options.memory_limit);
     let mut failures = Vec::new();
     for cand in &capable {
-        if let Some(pool_limit) = options.pool_vram_limit
-            && let MemoryLimit::Bytes(cap) = pool_limit.0
-            && let Some((rank, min_pool)) = cand.ranks.iter().find_map(|r| {
-                let min_pool =
-                    runtime_core::DeploymentCapabilities::min_device_pool_bytes(r).ok()?;
-                (cap < min_pool).then_some((r.rank, min_pool))
-            })
-        {
-            failures.push(format!(
-                "{}: rank {rank} device pool requires >= {}, --pool-vram allows {}",
-                cand.deployment_id,
-                gib(min_pool),
-                gib(cap),
-            ));
-            continue;
-        }
+        let revision = super::gpu::core_revision(
+            &cand.hardware_identity,
+            cand.architecture[0],
+            cand.architecture[1],
+        );
+        let integrated_pool = pool.statuses.iter().any(|status| {
+            status
+                .gpus
+                .iter()
+                .any(|gpu| gpu.revision == revision && gpu.group.is_none() && gpu.is_integrated())
+        });
         let multi_host = cand.cluster_world.is_some();
         let local_ranks = if multi_host { 1 } else { cand.ranks.len().max(1) };
         let host_mapped_total = if multi_host {
@@ -2671,25 +2824,20 @@ fn choose_pool_deployment(
                 .iter()
                 .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes))
         };
-        let async_host_ram = match options.pool_ram_limit.map(|limit| limit.0) {
-            Some(MemoryLimit::Bytes(bytes)) => (bytes, bytes),
-            _ => (0, 0),
-        };
         let mut rank_bytes = Vec::with_capacity(cand.ranks.len());
         let mut sizing_error = None;
         for r in &cand.ranks {
-            let mapped = if multi_host {
-                r.fixed_mapped_host_bytes
+            let need = if integrated_pool {
+                cand.min_integrated_rank_device_bytes(r, options)
             } else {
-                host_mapped_total
+                let mapped = if multi_host {
+                    r.fixed_mapped_host_bytes
+                } else {
+                    host_mapped_total
+                };
+                cand.min_discrete_rank_device_bytes(r, options, local_ranks, mapped, (0, 0))
             };
-            match cand.min_discrete_rank_device_bytes(
-                r,
-                options,
-                local_ranks,
-                mapped,
-                async_host_ram,
-            ) {
+            match need {
                 Ok(bytes) => rank_bytes.push(bytes),
                 Err(err) => {
                     sizing_error = Some(err.to_string());
@@ -2707,11 +2855,7 @@ fn choose_pool_deployment(
             Some(_) => 0,
         };
         let needs = plan::Needs {
-            revision: super::gpu::core_revision(
-                &cand.hardware_identity,
-                cand.architecture[0],
-                cand.architecture[1],
-            ),
+            revision,
             multi_host,
             rank_bytes,
             reserve_bytes,
@@ -2719,9 +2863,42 @@ fn choose_pool_deployment(
             rank_directories: vec![String::new(); cand.ranks.len()],
             source_node: None,
         };
-        match plan::plan(&needs, &names, &adjusted_statuses, &constraints) {
-            Ok(_) => return Ok(Some(cand.deployment_id.clone())),
-            Err(err) => failures.push(format!("{}: {err}", cand.deployment_id)),
+        let mut cand_statuses = adjusted_statuses.clone();
+        let mut last_feasibility_err = None;
+        loop {
+            match plan::plan(&needs, &names, &cand_statuses, &constraints) {
+                Ok(placements) => {
+                    match verify_placement_feasibility(cand, &placements, pool.statuses, options)? {
+                        Ok(()) => return Ok(Some(cand.deployment_id.clone())),
+                        Err((bad_node, excluded_uuids, reason)) => {
+                            last_feasibility_err = Some(reason);
+                            let mut excluded = 0usize;
+                            for gpu in &mut cand_statuses[bad_node].gpus {
+                                if gpu.group.is_none() && excluded_uuids.contains(&gpu.uuid) {
+                                    gpu.group = Some(cand.deployment_id.clone());
+                                    excluded += 1;
+                                }
+                            }
+                            if excluded == 0 {
+                                failures.push(format!(
+                                    "{}: {}",
+                                    cand.deployment_id,
+                                    last_feasibility_err.unwrap_or_default()
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!(
+                        "{}: {}",
+                        cand.deployment_id,
+                        last_feasibility_err.unwrap_or_else(|| err.to_string())
+                    ));
+                    break;
+                }
+            }
         }
     }
     let mut reasons = cap_rejections;
@@ -2747,15 +2924,28 @@ fn select_pool_deployment(
     ) {
         return Ok(None);
     }
-    let profiles = crate::trust::publishers(
-        &args.publisher_keys,
-        true,
-        crate::environment::home_directory,
-    )
-    .map_err(|e| e.to_string())?;
-    let Ok(candidates) = runtime_core::VerifiedCore::deployment_capabilities(primary, &profiles, None)
-    else {
-        return Ok(None);
+    let profiles =
+        controller_publisher_profiles(&args.publisher_keys, args.trust_store.as_deref())?;
+    let candidates = match runtime_core::VerifiedCore::deployment_capabilities(primary, &profiles, None) {
+        Ok(candidates) => candidates,
+        Err(_) => {
+            let Ok(resolved) = flare::trust::resolve_identity(
+                primary,
+                &args.publisher_keys,
+                &(&args.hub).into(),
+                args.trust_store.as_deref(),
+            ) else {
+                return Ok(None);
+            };
+            let Ok(candidates) = runtime_core::VerifiedCore::deployment_capabilities(
+                primary,
+                &resolved.profiles,
+                None,
+            ) else {
+                return Ok(None);
+            };
+            candidates
+        }
     };
     let requested_tp = args.hub.tensor_parallel.first().copied();
     let options = args.load_options();
@@ -3176,6 +3366,8 @@ mod tests {
             gpus_error: None,
             cores: Vec::new(),
             address_toward: None,
+            host_memory_total: None,
+            host_memory_free: None,
         };
         assert!(check_space(&status, 2 << 30).is_ok());
         let error = check_space(&status, 3 << 30).unwrap_err().to_string();
@@ -5113,11 +5305,14 @@ mod tests {
                     revision: "gb202".into(),
                     memory_total: total_gib * GIB_U64,
                     memory_free: free_gib * GIB_U64,
+                    integrated: Some(false),
                     group: None,
                 }],
                 gpus_error: None,
                 cores: vec![],
                 address_toward: None,
+                host_memory_total: Some(256 * GIB_U64),
+                host_memory_free: Some(200 * GIB_U64),
             }];
             (nodes, statuses)
         };
@@ -5227,6 +5422,560 @@ mod tests {
         assert!(
             fail_err.contains("dep-resident") && fail_err.contains("dep-pooled"),
             "{fail_err}"
+        );
+    }
+
+    #[test]
+    fn choose_pool_deployment_handles_integrated_unified_dram_and_discrete_host_ram() {
+        const GIB_U64: u64 = 1 << 30;
+        const MIB_U64: u64 = 1 << 20;
+
+        let make_spark_tp2 = |id: &str,
+                              fixed_gib: u64,
+                              mapped_gib: u64,
+                              pooled: bool|
+         -> runtime_core::DeploymentCapabilities {
+            let make_rank = |rank: u32| runtime_core::RankMemoryProfile {
+                rank,
+                fixed_device_bytes: fixed_gib * GIB_U64,
+                fixed_mapped_host_bytes: mapped_gib * GIB_U64,
+                device_pools: if pooled {
+                    vec![runtime_core::DevicePoolBounds {
+                        min_bytes: 338 * MIB_U64,
+                        max_bytes: 64 * GIB_U64,
+                        alignment: 2 * MIB_U64,
+                    }]
+                } else {
+                    vec![]
+                },
+                kv_page_unit_bytes: 64 * 1024,
+                kv_page_alignment: 2 * MIB_U64,
+                kv_page_maximum: 65536,
+                state_row_unit_bytes: 4 * MIB_U64,
+                state_row_alignment: 2 * MIB_U64,
+                state_row_maximum: 256,
+                async_channels: if pooled {
+                    vec![(4096, 64 * GIB_U64)]
+                } else {
+                    vec![]
+                },
+                has_external_extents: pooled,
+            };
+            runtime_core::DeploymentCapabilities {
+                index: usize::from(pooled),
+                deployment_id: id.into(),
+                hardware_identity: "gb10".into(),
+                architecture: [12, 1],
+                tensor_parallel: 2,
+                cluster_world: Some(2),
+                has_device_pool: pooled,
+                has_async_transfers: pooled,
+                has_external_extents: pooled,
+                has_mapped_host_weights: mapped_gib > 0,
+                max_active: 16,
+                speculative_widths: vec![1, 6],
+                max_draft_tokens: 5,
+                has_decode_graph: true,
+                spec_state_rows_per_request: 1,
+                plain_state_rows_per_request: 1,
+                max_sequence_tokens: 262_144,
+                page_tokens: 64,
+                reserve_bytes: 2 * GIB_U64,
+                ranks: vec![make_rank(0), make_rank(1)],
+            }
+        };
+
+        let make_spark_pool = |free_gib: u64, integrated: Option<bool>| {
+            let nodes: Vec<Node> = (0..2)
+                .map(|i| Node {
+                    name: format!("spark{i}"),
+                    fingerprint: format!("fp{i}"),
+                    public_key: String::new(),
+                    address: format!("127.0.0.1:{}", 9000 + i),
+                })
+                .collect();
+            let statuses: Vec<NodeStatus> = (0..2)
+                .map(|i| NodeStatus {
+                    fingerprint: format!("fp{i}"),
+                    free_bytes: 500 * GIB_U64,
+                    controllers_revision: 1,
+                    group: None,
+                    groups: vec![],
+                    gpus: vec![GpuStatus {
+                        index: 0,
+                        uuid: format!("GPU-00000000-0000-0000-0000-00000000000{i}"),
+                        name: "NVIDIA GB10".into(),
+                        revision: "gb10".into(),
+                        memory_total: 128 * GIB_U64,
+                        memory_free: free_gib * GIB_U64,
+                        integrated,
+                        group: None,
+                    }],
+                    gpus_error: None,
+                    cores: vec![],
+                    address_toward: None,
+                    host_memory_total: Some(128 * GIB_U64),
+                    host_memory_free: Some(free_gib * GIB_U64),
+                })
+                .collect();
+            (nodes, statuses)
+        };
+
+        // 96 GiB fixed + 8 GiB mapped_host + 0.5 GiB overhead + cache + headroom + 8.4 GiB Spark
+        // host_reserve exceeds 112 GiB free unified DRAM (even though discrete sizing would have
+        // charged only 8 GiB / 512 = 16 MiB and falsely picked resident). Must pick pooled for
+        // both explicit `integrated: Some(true)` and older agents omitting `integrated` (`None`).
+        let res = make_spark_tp2("gb10-tp2-fixed", 96, 8, false);
+        let pooled = make_spark_tp2("gb10-tp2-pooled", 12, 0, true);
+        for integrated_field in [Some(true), None] {
+            let (nodes, statuses) = make_spark_pool(112, integrated_field);
+            let ctx = PoolPlacementContext {
+                nodes: &nodes,
+                statuses: &statuses,
+                candidates: &[],
+                gpus: &[],
+            };
+            assert_eq!(
+                choose_pool_deployment(
+                    vec![res.clone(), pooled.clone()],
+                    Some(2),
+                    &runtime_core::LoadOptions::default(),
+                    Some(&ctx),
+                )
+                .unwrap(),
+                Some("gb10-tp2-pooled".into())
+            );
+        }
+
+        // `--pool-vram 100M` (below 338 MiB Sizing.minimum) must reject on GB10 clusters too.
+        let (nodes, statuses) = make_spark_pool(112, Some(true));
+        let ctx = PoolPlacementContext {
+            nodes: &nodes,
+            statuses: &statuses,
+            candidates: &[],
+            gpus: &[],
+        };
+        let err_pool_vram = choose_pool_deployment(
+            vec![res.clone(), pooled.clone()],
+            Some(2),
+            &runtime_core::LoadOptions {
+                pool_vram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(
+                    100 * MIB_U64,
+                ))),
+                ..Default::default()
+            },
+            Some(&ctx),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_pool_vram.contains("device pool requires"),
+            "{err_pool_vram}"
+        );
+
+        // `--memory-limit 40G --pool-ram 64G` on GB10 clamps the host pool inside the 40 GiB
+        // unified budget and selects pooled cleanly.
+        assert_eq!(
+            choose_pool_deployment(
+                vec![res, pooled],
+                Some(2),
+                &runtime_core::LoadOptions {
+                    memory_limit: Some(MemoryLimit::Bytes(40 * GIB_U64)),
+                    pool_ram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(
+                        64 * GIB_U64
+                    ))),
+                    ..Default::default()
+                },
+                Some(&ctx),
+            )
+            .unwrap(),
+            Some("gb10-tp2-pooled".into())
+        );
+
+        // Discrete GPU host-RAM check: mapped-host resident needs 250 GiB RAM.
+        let mut mapped_disc = runtime_core::DeploymentCapabilities {
+            index: 0,
+            deployment_id: "gb202-tp1-mapped".into(),
+            hardware_identity: "gb202".into(),
+            architecture: [12, 0],
+            tensor_parallel: 1,
+            cluster_world: None,
+            has_device_pool: false,
+            has_async_transfers: false,
+            has_external_extents: false,
+            has_mapped_host_weights: true,
+            max_active: 16,
+            speculative_widths: vec![1, 6],
+            max_draft_tokens: 5,
+            has_decode_graph: true,
+            spec_state_rows_per_request: 1,
+            plain_state_rows_per_request: 1,
+            max_sequence_tokens: 262_144,
+            page_tokens: 64,
+            reserve_bytes: 2 * GIB_U64,
+            ranks: vec![runtime_core::RankMemoryProfile {
+                rank: 0,
+                fixed_device_bytes: 20 * GIB_U64,
+                fixed_mapped_host_bytes: 250 * GIB_U64,
+                device_pools: vec![],
+                kv_page_unit_bytes: 64 * 1024,
+                kv_page_alignment: 2 * MIB_U64,
+                kv_page_maximum: 65536,
+                state_row_unit_bytes: 4 * MIB_U64,
+                state_row_alignment: 2 * MIB_U64,
+                state_row_maximum: 256,
+                async_channels: vec![],
+                has_external_extents: false,
+            }],
+        };
+        let mut pooled_disc = mapped_disc.clone();
+        pooled_disc.index = 1;
+        pooled_disc.deployment_id = "gb202-tp1-pooled".into();
+        pooled_disc.has_device_pool = true;
+        pooled_disc.has_async_transfers = true;
+        pooled_disc.has_external_extents = true;
+        pooled_disc.has_mapped_host_weights = false;
+        pooled_disc.ranks[0].fixed_device_bytes = 6 * GIB_U64;
+        pooled_disc.ranks[0].fixed_mapped_host_bytes = 64 * MIB_U64;
+        pooled_disc.ranks[0].device_pools = vec![runtime_core::DevicePoolBounds {
+            min_bytes: 338 * MIB_U64,
+            max_bytes: 64 * GIB_U64,
+            alignment: 2 * MIB_U64,
+        }];
+        pooled_disc.ranks[0].async_channels = vec![(4096, 64 * GIB_U64)];
+        pooled_disc.ranks[0].has_external_extents = true;
+        mapped_disc.ranks[0].has_external_extents = false;
+
+        let disc_nodes = vec![
+            Node {
+                name: "low-ram".into(),
+                fingerprint: "fp0".into(),
+                public_key: String::new(),
+                address: "127.0.0.1:9100".into(),
+            },
+            Node {
+                name: "high-ram".into(),
+                fingerprint: "fp1".into(),
+                public_key: String::new(),
+                address: "127.0.0.1:9101".into(),
+            },
+        ];
+        let disc_statuses = vec![
+            NodeStatus {
+                fingerprint: "fp0".into(),
+                free_bytes: 500 * GIB_U64,
+                controllers_revision: 1,
+                group: None,
+                groups: vec![],
+                gpus: vec![GpuStatus {
+                    index: 0,
+                    uuid: "GPU-11111111-0000-0000-0000-000000000000".into(),
+                    name: "RTX 5090".into(),
+                    revision: "gb202".into(),
+                    memory_total: 32 * GIB_U64,
+                    memory_free: 31 * GIB_U64,
+                    integrated: Some(false),
+                    group: None,
+                }],
+                gpus_error: None,
+                cores: vec![],
+                address_toward: None,
+                host_memory_total: Some(128 * GIB_U64),
+                host_memory_free: Some(110 * GIB_U64),
+            },
+            NodeStatus {
+                fingerprint: "fp1".into(),
+                free_bytes: 500 * GIB_U64,
+                controllers_revision: 1,
+                group: None,
+                groups: vec![],
+                gpus: vec![GpuStatus {
+                    index: 0,
+                    uuid: "GPU-22222222-0000-0000-0000-000000000000".into(),
+                    name: "RTX 5090".into(),
+                    revision: "gb202".into(),
+                    memory_total: 32 * GIB_U64,
+                    memory_free: 31 * GIB_U64,
+                    integrated: Some(false),
+                    group: None,
+                }],
+                gpus_error: None,
+                cores: vec![],
+                address_toward: None,
+                host_memory_total: Some(512 * GIB_U64),
+                host_memory_free: Some(450 * GIB_U64),
+            },
+        ];
+
+        // Constrained to `low-ram` (110 GiB available RAM < 250 GiB mapped host) -> picks pooled.
+        let low_only = PoolPlacementContext {
+            nodes: &disc_nodes,
+            statuses: &disc_statuses,
+            candidates: &["low-ram".into()],
+            gpus: &[],
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![mapped_disc.clone(), pooled_disc.clone()],
+                Some(1),
+                &runtime_core::LoadOptions::default(),
+                Some(&low_only),
+            )
+            .unwrap(),
+            Some("gb202-tp1-pooled".into())
+        );
+
+        // Unconstrained across both nodes -> retries past `low-ram` and selects mapped-host on `high-ram`.
+        let both = PoolPlacementContext {
+            nodes: &disc_nodes,
+            statuses: &disc_statuses,
+            candidates: &[],
+            gpus: &[],
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![mapped_disc, pooled_disc],
+                Some(1),
+                &runtime_core::LoadOptions::default(),
+                Some(&both),
+            )
+            .unwrap(),
+            Some("gb202-tp1-mapped".into())
+        );
+    }
+
+    #[test]
+    fn select_pool_deployment_verifies_remembered_third_party_publishers_from_trust_store() {
+        use clap::Parser as _;
+        use flare_helios::core::{PayloadId, container, export as publish, schema::wire};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Third Party Org".into(),
+            namespace: "third-party-org".into(),
+            public_key,
+            development: false,
+        };
+        let pub_hex: String = public_key.iter().map(|b| format!("{b:02x}")).collect();
+        let trust_path = temp.path().join("trust.toml");
+        fs::write(
+            &trust_path,
+            format!(
+                "[[trusted]]\nfingerprint = {:?}\nnamespace = {:?}\npublic_key = {:?}\nname = {:?}\nidentity = \"profile\"\n",
+                publisher.fingerprint(),
+                publisher.namespace,
+                pub_hex,
+                publisher.name,
+            ),
+        )
+        .unwrap();
+
+        let core_dir = temp.path().join("core");
+        fs::create_dir_all(&core_dir).unwrap();
+        let weights = b"shared-third-party-weights".repeat(16);
+        let weights_path = temp.path().join("weights.bin");
+        fs::write(&weights_path, &weights).unwrap();
+        let weights_id = PayloadId::of(&weights);
+        let graph_path = temp.path().join("graph.bin");
+        fs::write(&graph_path, b"graph-bytes").unwrap();
+
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "third-party-model".into(),
+            identity: "third-party-sm120".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            reserve_bytes: Some(2 << 30),
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let make_deployment = |id: &str, fixed_bytes: u64, pooled: bool| {
+            let mut allocations = vec![wire::Allocation {
+                name: "device-0".into(),
+                nbytes: fixed_bytes,
+                alignment: 4096,
+                ..Default::default()
+            }];
+            if pooled {
+                allocations.push(wire::Allocation {
+                    name: "pool-0".into(),
+                    nbytes: 0,
+                    alignment: 2 << 20,
+                    address: Some(0x1_0000_0000),
+                    sizing: Some(flare_helios::runtime_core::wire::Sizing {
+                        capacity: flare_helios::runtime_core::wire::Capacity::DevicePool as i32,
+                        unit_bytes: 2 << 20,
+                        minimum: 16,
+                        maximum: 1024,
+                    }),
+                    ..Default::default()
+                });
+            }
+            let execution = if pooled {
+                Some(flare_helios::runtime_core::wire::Execution {
+                    async_transfers: vec![flare_helios::runtime_core::wire::AsyncTransfer {
+                        alignment: 4096,
+                        max_host_pool_bytes: 8 << 30,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+            publish::PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: id.into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(contract.clone()),
+                    ..Default::default()
+                },
+                ranks: vec![publish::PublishRank {
+                    body: wire::RankBody {
+                        rank: 0,
+                        deployment_id: id.into(),
+                        context: Some(Default::default()),
+                        allocations,
+                        initializers: vec![wire::Initializer {
+                            allocation: "device-0".into(),
+                            destination_offset: 0,
+                            source: Some(wire::PayloadUse {
+                                slice: Some(wire::PayloadSlice {
+                                    payload_id: weights_id.as_bytes().to_vec(),
+                                    offset: 0,
+                                    nbytes: weights.len() as u64,
+                                }),
+                                role: wire::PayloadRole::Weights as i32,
+                            }),
+                        }],
+                        execution,
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads: vec![publish::PublishPayload {
+                        role: wire::PayloadRole::Weights,
+                        relative: format!("weights/{id}/rank0.safetensors"),
+                        source: container::Slice::new(
+                            std::sync::Arc::new(fs::File::open(&weights_path).unwrap()),
+                            0,
+                            weights.len() as u64,
+                        )
+                        .unwrap(),
+                        id: weights_id,
+                        tensor: None,
+                    }],
+                    resources: vec![publish::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path.clone(),
+                        nbytes: 11,
+                    }],
+                }],
+                payloads: vec![],
+            }
+        };
+
+        let request = publish::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "third-party-org/model".into(),
+                hardware_identity: "gb202".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: publisher.namespace.clone(),
+                    official_source: "https://huggingface.co/third-party-org/model".into(),
+                    development: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![
+                make_deployment("gb202-tp1-fixed", 69 << 30, false),
+                make_deployment("gb202-tp1-pooled", 6 << 30, true),
+            ],
+            core_id: [9u8; 32],
+            public_key,
+            accepted: publisher.namespace.clone(),
+            no_weights: false,
+        };
+        publish::publish(&request, &key, publish::Destination::Directory(&core_dir)).unwrap();
+        let primary = core_dir.join("model.safetensors");
+
+        // Supply ONLY `--trust-store` (no `--publisher-keys`) and `--offline`, proving
+        // `select_pool_deployment` resolves remembered third-party publishers from `trust.toml`
+        // instead of silently returning `Ok(None)`.
+        let cli = crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            primary.to_str().unwrap(),
+            "--trust-store",
+            trust_path.to_str().unwrap(),
+            "--offline",
+        ])
+        .unwrap();
+        let crate::cli::Command::Run(run_args) = cli.command else {
+            panic!("expected run command");
+        };
+
+        let nodes = vec![Node {
+            name: "node0".into(),
+            fingerprint: "fp0".into(),
+            public_key: String::new(),
+            address: "127.0.0.1:9000".into(),
+        }];
+        let statuses = vec![NodeStatus {
+            fingerprint: "fp0".into(),
+            free_bytes: 500 << 30,
+            controllers_revision: 1,
+            group: None,
+            groups: vec![],
+            gpus: vec![GpuStatus {
+                index: 0,
+                uuid: "GPU-33333333-0000-0000-0000-000000000000".into(),
+                name: "RTX 5090".into(),
+                revision: "gb202".into(),
+                memory_total: 32 << 30,
+                memory_free: 31 << 30,
+                integrated: Some(false),
+                group: None,
+            }],
+            gpus_error: None,
+            cores: vec![],
+            address_toward: None,
+            host_memory_total: Some(128 << 30),
+            host_memory_free: Some(100 << 30),
+        }];
+        let ctx = PoolPlacementContext {
+            nodes: &nodes,
+            statuses: &statuses,
+            candidates: &[],
+            gpus: &[],
+        };
+        assert_eq!(
+            select_pool_deployment(&primary, &run_args, Some(&ctx)).unwrap(),
+            Some("gb202-tp1-pooled".into())
         );
     }
 }

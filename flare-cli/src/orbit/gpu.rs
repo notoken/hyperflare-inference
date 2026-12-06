@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use super::Failure;
 
+/// Total and available host RAM in bytes, clamped to Linux cgroup v2 memory limits when present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostMemory {
+    pub total: u64,
+    pub available: u64,
+}
+
 /// One GPU as the agent reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gpu {
@@ -28,10 +35,13 @@ pub struct Gpu {
     /// compute capability.
     pub revision: String,
     /// Device memory in bytes. NVML reports no device memory for an integrated GPU that shares
-    /// host memory (GB10); this field then holds the host's `MemTotal`.
+    /// host memory (GB10); this field then holds the host's total memory.
     pub memory_total: u64,
-    /// Unallocated device memory in bytes, or the host's `MemAvailable` for an integrated GPU.
+    /// Unallocated device memory in bytes, or the host's available memory for an integrated GPU.
     pub memory_free: u64,
+    /// True when the GPU shares host DRAM (integrated unified-memory SoC such as GB10/Orin).
+    #[serde(default)]
+    pub integrated: bool,
     /// Percent of the sample period in which a kernel ran; absent when NVML does not report it.
     #[serde(default)]
     pub utilization: Option<u32>,
@@ -74,9 +84,14 @@ pub fn enumerate() -> Result<Vec<Gpu>, Failure> {
             .device_cuda_compute_capability(device)
             .ok_or_else(|| Failure::from("NVML missing nvmlDeviceGetCudaComputeCapability"))?
             .map_err(|code| check(nvml, "nvmlDeviceGetCudaComputeCapability", code))?;
-        let (memory_total, memory_free) = match nvml.device_memory_info(device) {
-            Ok(memory) => (memory.total, memory.free),
-            Err(NOT_SUPPORTED) => host_memory()?,
+        let (memory_total, memory_free, integrated) = match nvml.device_memory_info(device) {
+            Ok(memory) if memory.total > 0 && memory.total != u64::MAX => {
+                (memory.total, memory.free.min(memory.total), false)
+            }
+            Ok(_) | Err(NOT_SUPPORTED) => {
+                let host = host_memory()?;
+                (host.total, host.available, true)
+            }
             Err(code) => return Err(check(nvml, "nvmlDeviceGetMemoryInfo", code)),
         };
 
@@ -104,6 +119,7 @@ pub fn enumerate() -> Result<Vec<Gpu>, Failure> {
             revision: revision(pci_device_id, major, minor),
             memory_total,
             memory_free,
+            integrated,
             utilization,
             memory_utilization,
             temperature,
@@ -157,11 +173,23 @@ fn revision(pci_device_id: u32, major: c_int, minor: c_int) -> String {
         .unwrap_or_else(|| capability_revision(major, minor))
 }
 
-/// Total and available host memory in bytes, which an integrated GPU allocates from.
-fn host_memory() -> Result<(u64, u64), Failure> {
+/// Known unified-memory SoC revisions used only as a fallback when an older agent omits the
+/// explicit `integrated` GPU field in `STATUS`.
+pub fn is_integrated_revision(revision: &str) -> bool {
+    matches!(revision, "gb10" | "gb10b" | "ga10b")
+}
+
+/// Total and available host memory in bytes (cgroup v2 clamped on Linux), which an integrated GPU
+/// allocates from and discrete GPUs use for mapped-host weights and async transfer pools.
+pub fn host_memory() -> Result<HostMemory, Failure> {
+    if let Some((available, total)) = flare_helios::runtime_core::host_ram_bytes() {
+        return Ok(HostMemory { total, available });
+    }
     let text = std::fs::read_to_string("/proc/meminfo")
         .map_err(|error| format!("cannot read /proc/meminfo: {error}"))?;
-    meminfo(&text).ok_or_else(|| "/proc/meminfo lacks MemTotal or MemAvailable".into())
+    let (total, available) = meminfo(&text)
+        .ok_or_else(|| Failure::from("/proc/meminfo lacks MemTotal or MemAvailable"))?;
+    Ok(HostMemory { total, available })
 }
 
 /// `MemTotal` and `MemAvailable` from /proc/meminfo text, converted from KiB to bytes.
@@ -235,6 +263,17 @@ mod tests {
         let text = "MemTotal:       130535212 kB\nMemFree:         1000 kB\nMemAvailable:   120000000 kB\n";
         assert_eq!(meminfo(text), Some((130535212 * 1024, 120000000 * 1024)));
         assert_eq!(meminfo("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn host_memory_and_integrated_revision_fallback_work() {
+        let host = host_memory().unwrap();
+        assert!(host.total > 0 && host.available <= host.total, "{host:?}");
+        assert!(is_integrated_revision("gb10"));
+        assert!(is_integrated_revision("gb10b"));
+        assert!(is_integrated_revision("ga10b"));
+        assert!(!is_integrated_revision("gb202"));
+        assert!(!is_integrated_revision("gb300"));
     }
 
     #[test]

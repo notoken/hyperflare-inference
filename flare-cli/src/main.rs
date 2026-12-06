@@ -75,6 +75,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     flare_helios::raise_open_file_limit(STARTUP_OPEN_FILE_LIMIT);
     let matches = cli::Cli::command().get_matches();
     let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let cli::Command::DeviceCapabilities { ordinals } = &parsed.command {
+        let probed = hardware::probe_capabilities(ordinals);
+        println!("{}", serde_json::to_string(&probed)?);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let home = environment::home_directory()?;
     let config_path = parsed
         .config
@@ -117,6 +122,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             println!("{}", hardware::detect(gpu_count as usize)?);
             return Ok(std::process::ExitCode::SUCCESS);
         }
+        cli::Command::DeviceCapabilities { .. } => unreachable!("handled before config load"),
         #[cfg(unix)]
         cli::Command::CheckpointTransport { socket } => {
             fabric_transport::run(&socket).map_err(|e| e.to_string())?;
@@ -246,16 +252,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     .map_err(|e| e.to_string())?,
             );
         }
-        let membership = match (
+        let (authorized, membership) = match (
             flare_helios::runtime_core::core_cluster(&authorized),
             args.rendezvous.as_ref(),
         ) {
             (Some(_), Some(_)) => {
                 args.rank = Some(0);
-                Some(
-                    distribution::root(&authorized, &publisher, &root, &args, &progress)
-                        .map_err(|e| e.to_string())?,
-                )
+                let (authorized, membership) =
+                    distribution::root(authorized, &publisher, &root, &args, &progress)
+                        .map_err(|e| e.to_string())?;
+                (authorized, Some(membership))
             }
             (Some(_), None) => {
                 return Err("a multi-host core requires --rendezvous HOST:PORT or --hosts".into());
@@ -267,7 +273,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 if args.roce_ring || args.roce_chain {
                     return Err("--roce-ring and --roce-chain require a multi-host core".into());
                 }
-                None
+                (authorized, None)
             }
         };
         (authorized, membership)
